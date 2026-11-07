@@ -37,7 +37,7 @@ _SRC = Path(__file__).resolve().parent / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aed_siting import viz
+from aed_siting import style, viz
 from aed_siting.baselines import demand_ranked_topk
 from aed_siting.config import DEFAULT_TOWN, PROCESSED_DIR, SEED, TOWNS, town_label
 from aed_siting.hours import classify_frame
@@ -47,7 +47,8 @@ from aed_siting.queue import build_queue as build_queue_frame
 from aed_siting.safety import BANNER, DISCLOSURES, OFFICIAL_CHANNELS, safe_failure
 from aed_siting.simulate import outage_stress, simulate
 
-st.set_page_config(page_title="AED Siting — Singapore", layout="wide")
+st.set_page_config(page_title="AED Siting — Singapore", page_icon="🫀", layout="wide")
+style.apply()
 
 
 def banner() -> None:
@@ -1512,13 +1513,8 @@ def main() -> None:
         if queue is not None and not queue.empty and budget <= len(queue)
         else s["baseline_coverage"]
     )
-    st.title("Where should the next AEDs go?")
-    st.markdown(
-        f"**{s['town_label']}** has **{s['existing_aeds']} public AEDs** (heart "
-        f"defibrillators). **{s['baseline_coverage']:.0%}** of people (modelled) are within a "
-        f"{s['budget_min']:.0f}-minute round trip on foot of one. Funding **{budget} more** "
-        f"in the best places would raise that to **{after:.0%}**. "
-        "New here? Open **Start here**."
+    style.header(
+        s["town_label"], s["existing_aeds"], s["baseline_coverage"], s["budget_min"], budget, after
     )
 
     intro, existing, plan, test, evidence = st.tabs(
@@ -1540,11 +1536,10 @@ def main() -> None:
         banner()
         screen_evidence(art, preset, budget)
 
-    st.caption(
+    style.footer(
         f"Artifacts built with pipeline seed {s['seed']} · {s['threshold_m']:.0f} m reach "
-        f"· demand proxy `{s['primary_proxy']}` · source data February 2020 "
+        f"· demand proxy {s['primary_proxy']} · source data February 2020 "
         "· all figures are modelled planning estimates."
     )
-
 
 main()
