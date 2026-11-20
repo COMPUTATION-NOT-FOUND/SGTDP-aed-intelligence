@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
-import time
+from html import escape
 from pathlib import Path
 
 import geopandas as gpd
@@ -47,7 +47,9 @@ from aed_siting.queue import build_queue as build_queue_frame
 from aed_siting.safety import BANNER, DISCLOSURES, OFFICIAL_CHANNELS, safe_failure
 from aed_siting.simulate import outage_stress, simulate
 
-st.set_page_config(page_title="AED Siting — Singapore", page_icon="🫀", layout="wide")
+st.set_page_config(
+    page_title="AED Siting — Singapore", page_icon=":material/ecg_heart:", layout="wide"
+)
 style.apply()
 
 
@@ -279,12 +281,14 @@ def plan_map(
     budget: int,
     layers_on: dict,
     flash: int | None = None,
-    pick_mode: str = "Off",
+    candidates_on: bool | None = None,
+    selected: str | None = None,
 ):
     """Assemble the Plan map: covered ground, remaining gaps, and what the plan adds.
 
-    ``pick_mode`` adds the clickable candidate layer. It is off by default so the
-    map stays a picture of the plan until a planner explicitly starts overriding.
+    ``candidates_on`` controls the clickable site layer: ``None`` omits it (the
+    replay maps), ``False`` makes only the sites the plan names clickable, and
+    ``True`` adds every eligible building so any of them can be pinned.
     """
     s = art["summary"]
     radius = s["threshold_m"]
@@ -320,16 +324,18 @@ def plan_map(
         layers.append(
             viz.worst_point_layer(s.get("worst_point_before"), s.get("worst_radius_before", 0))
         )
-    if pick_mode != "Off":
-        slug = s["town"]
-        layers.append(
-            viz.candidate_markers(
-                art.get("candidates"),
-                proposed_ids=tuple(proposed["site_id"]) if proposed is not None else (),
-                pinned=tuple(st.session_state.get(f"pins_{slug}", [])),
-                vetoed=tuple(st.session_state.get(f"vetos_{slug}", [])),
-            )
+    if candidates_on is not None:
+        pinned, vetoed = overrides(s["town"])
+        markers = viz.candidate_markers(
+            art.get("candidates"),
+            proposed_ids=tuple(proposed["site_id"]) if proposed is not None else (),
+            pinned=tuple(pinned),
+            vetoed=tuple(vetoed),
+            limit=400 if candidates_on else 0,
+            selected=selected,
         )
+        if markers is not None:
+            layers.append(markers)
     return viz.deck(layers, existing if existing is not None else grid)
 
 
@@ -381,43 +387,74 @@ def _gap_breakdown(art: dict, preset: str, budget: int) -> None:
     )
 
 
-def _handle_map_click(event, slug: str, target: str) -> None:
-    """Turn a map selection into a pending override, then rerun.
+#: The two override lists. Plain session-state lists, not widget keys: every
+#: control that edits them (map click, queue row, search, buttons) runs as a
+#: callback before the script, so the solve always sees the current lists and
+#: there is no "pending" hand-off between the sidebar and the tabs.
+OVERRIDE_KINDS = ("pins", "vetos")
 
-    The override multiselects live in the sidebar, which Streamlit renders
-    *before* the tabs; writing to a widget's key after that widget exists raises.
-    So the click only records an intent here, and :func:`apply_pending_overrides`
-    folds it into the widget state at the top of the next run, before the
-    multiselect is built.
 
-    Clicks are additive on purpose. A click that toggled would fight the
-    selection state, which survives the rerun and would immediately re-fire;
-    removal therefore stays with the sidebar lists, which is also the path that
-    works without a mouse.
+def overrides(slug: str, state=None) -> tuple[list[str], list[str]]:
+    """The current pinned and vetoed site ids for one town."""
+    state = st.session_state if state is None else state
+    return list(state.get(f"pins_{slug}", [])), list(state.get(f"vetos_{slug}", []))
+
+
+def set_override(slug: str, site_id: str, kind: str | None, state=None) -> None:
+    """Put a site in exactly one override list, or in none when ``kind`` is None.
+
+    Pin and veto are mutually exclusive. The old pair of independent lists let
+    one site be both at once; the solver then silently honoured the veto and the
+    screen still counted it as a pin.
     """
-    if event is None:
-        return
-    selection = getattr(event, "selection", None) or {}
-    objects = selection.get("objects") or {}
-    picked = objects.get(viz.CANDIDATE_LAYER_ID) or []
-    if not picked:
-        return
-    site_id = picked[0].get("site_id")
-    if not site_id or site_id in st.session_state.get(f"{target}_{slug}", []):
-        return
-    st.session_state[f"_pending_{target}_{slug}"] = site_id
-    st.rerun()
+    state = st.session_state if state is None else state
+    for target in OVERRIDE_KINDS:
+        current = [s for s in state.get(f"{target}_{slug}", []) if s != site_id]
+        if target == kind:
+            current.append(site_id)
+        state[f"{target}_{slug}"] = current
 
 
-def apply_pending_overrides(slug: str) -> None:
-    """Fold map-click intents into the override widgets before they are built."""
-    for target in ("pins", "vetos"):
-        pending = st.session_state.pop(f"_pending_{target}_{slug}", None)
-        if not pending:
-            continue
-        current = list(st.session_state.get(f"{target}_{slug}", []))
-        if pending not in current:
-            st.session_state[f"{target}_{slug}"] = [*current, pending]
+def clear_overrides(slug: str, state=None) -> None:
+    """Drop every pin and veto for one town."""
+    state = st.session_state if state is None else state
+    for target in OVERRIDE_KINDS:
+        state[f"{target}_{slug}"] = []
+
+
+def _first_pick(widget_state, layer: str | None = None) -> object | None:
+    """First selected object (map) or row (table) from a widget's session state."""
+    if widget_state is None:
+        return None
+    selection = (
+        widget_state.get("selection")
+        if isinstance(widget_state, dict)
+        else getattr(widget_state, "selection", None)
+    ) or {}
+    get = selection.get if isinstance(selection, dict) else lambda k: getattr(selection, k, None)
+    if layer is not None:
+        picked = (get("objects") or {}).get(layer) or []
+        return picked[0].get("site_id") if picked else None
+    rows = get("rows") or []
+    return rows[0] if rows else None
+
+
+def select_site(slug: str, source: str, site_id: str | None, token=None) -> None:
+    """Make ``site_id`` the selected site when ``source``'s pick has changed.
+
+    Map and table selections persist across reruns, so reacting to the raw value
+    would snap the panel back to an old pick after the planner closed it or chose
+    another site elsewhere. Only a *new* pick from a source moves the selection.
+    ``token`` identifies a pick when the site id alone cannot: a table row keeps
+    its index while the queue reorders under it.
+    """
+    seen = f"_seen_{source}_{slug}"
+    token = site_id if token is None else token
+    if token == st.session_state.get(seen):
+        return
+    st.session_state[seen] = token
+    if site_id:
+        st.session_state[f"selected_{slug}"] = site_id
 
 
 #: Plain-language names for the ranking methods. The keys stay the technical
@@ -499,11 +536,7 @@ def buildings_with_aeds(slug: str) -> pd.DataFrame | None:
 def _buildings_map(buildings: pd.DataFrame, centre) -> pdk.Deck:
     """Buildings with devices, sized by count and coloured by listed hours."""
     data = buildings.assign(
-        label=lambda d: d["building"]
-        + " · "
-        + d["aeds"].astype(str)
-        + " AED(s) · "
-        + d["hours"],
+        label=lambda d: d["building"] + " · " + d["aeds"].astype(str) + " AED(s) · " + d["hours"],
         colour=lambda d: d["hours_bucket"].map(_HOURS_COLOURS),
         radius=lambda d: 18 + 10 * np.sqrt(d["aeds"]),
     )[["lon", "lat", "label", "colour", "radius"]]
@@ -641,8 +674,10 @@ def screen_existing(art: dict) -> None:
 
     multi = buildings[buildings["aeds"] > 1]
     all_day = int(
-        (classify_frame(pd.DataFrame(art["existing_aeds"].drop(columns="geometry")))
-         == "always_open").sum()
+        (
+            classify_frame(pd.DataFrame(art["existing_aeds"].drop(columns="geometry")))
+            == "always_open"
+        ).sum()
     )
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Registered AEDs", s["existing_aeds"])
@@ -679,8 +714,10 @@ def screen_existing(art: dict) -> None:
     st.pydeck_chart(_buildings_map(view, art["existing_aeds"]), key=f"map_existing_{s['town']}")
     st.markdown(
         viz.legend(
-            [(HOURS_LABELS[b], [*_HOURS_COLOURS[b], 230]) for b in ("always_open", "extended",
-                                                                   "daytime", "closed")]
+            [
+                (HOURS_LABELS[b], [*_HOURS_COLOURS[b], 230])
+                for b in ("always_open", "extended", "daytime", "closed")
+            ]
         )
         + " Bigger dot = more devices in the building.",
         unsafe_allow_html=True,
@@ -705,15 +742,259 @@ def screen_existing(art: dict) -> None:
     )
 
 
+#: Map layer toggles and their defaults. The checkboxes live on the Plan tab, but
+#: `main` reads these keys first so the Stress-test maps follow the same choice.
+LAYER_DEFAULTS = {"demand": True, "existing": True, "proposed": True, "worst": False}
+LAYER_LABELS = {
+    "demand": "Demand and gaps",
+    "existing": "Covered today",
+    "proposed": "What the plan adds",
+    "worst": "Worst-served point",
+}
+
+
+def layer_settings() -> dict:
+    """Current map-layer choices, falling back to the defaults before first render."""
+    return {k: bool(st.session_state.get(f"layer_{k}", v)) for k, v in LAYER_DEFAULTS.items()}
+
+
+def _tag(kind: str, text: str) -> str:
+    """Small coloured status pill (styled in `style.py`)."""
+    return f'<span class="aed-tag {kind}">{text}</span>'
+
+
+def override_cost(art: dict, queue: pd.DataFrame, budget: int) -> str | None:
+    """One sentence pricing the current overrides at this budget, or None if there are none.
+
+    An override the planner cannot price is not an informed override, so the
+    constrained solve is always compared against the same solve without them.
+    """
+    pins, vetos = art.get("_override_counts", (0, 0))
+    free_queue = art.get("_unconstrained")
+    if not (pins or vetos) or free_queue is None or free_queue.empty:
+        return None
+    at = min(budget, len(free_queue), len(queue))
+    unconstrained = float(free_queue["cumulative_coverage"].iloc[at - 1])
+    constrained = float(queue["cumulative_coverage"].iloc[at - 1])
+    cost = (unconstrained - constrained) * 100
+    head = f"**{pins} pinned, {vetos} vetoed.**"
+    if abs(cost) < 0.005:
+        return f"{head} No measurable cost at {budget} devices."
+    if cost > 0:
+        return (
+            f"{head} Costs **{cost:.2f} points** of coverage at {budget} devices "
+            f"({constrained:.1%} against {unconstrained:.1%} without your changes). "
+            "Every other pick was re-optimised around them."
+        )
+    # Greedy is a heuristic, not an exact method, so a forced pick can
+    # occasionally lead it somewhere better. Saying so beats implying a
+    # constraint can never help.
+    return (
+        f"{head} The plan *improved* by {-cost:.2f} points. The placement heuristic "
+        "is not exact, so a constraint can occasionally steer it somewhere better."
+    )
+
+
+def _on_find(slug: str) -> None:
+    """Search box callback: select the chosen site, then clear the box."""
+    site = st.session_state.get(f"find_{slug}")
+    if site:
+        st.session_state[f"selected_{slug}"] = site
+    st.session_state[f"find_{slug}"] = None
+
+
+def _deselect(slug: str) -> None:
+    st.session_state.pop(f"selected_{slug}", None)
+
+
+def _site_status(
+    site: str, pinned: list, vetoed: list, queue: pd.DataFrame, budget: int
+) -> tuple[str, str]:
+    """Status pill and one plain sentence for the selected site."""
+    ranks = dict(zip(queue["site_id"], queue["rank"], strict=True))
+    gains = dict(zip(queue["site_id"], queue["coverage_added_pp"], strict=True))
+    rank = ranks.get(site)
+    if site in vetoed:
+        return _tag("veto", "Vetoed"), (
+            "Excluded from every plan. The rest of the queue was re-optimised without it."
+        )
+    if site in pinned:
+        if rank and rank <= budget:
+            return _tag("pin", f"Pinned · #{rank}"), "Forced into the plan."
+        return _tag("pin", "Pinned"), (
+            f"You have {len(pinned)} pins but fund only {budget} devices, so this one "
+            "is not funded yet. Raise the budget or drop a pin."
+        )
+    if rank and rank <= budget:
+        return _tag("plan", f"In the plan · #{rank}"), (
+            f"Adds {gains[site]:.2f} points of coverage."
+        )
+    if rank:
+        return _tag("idle", f"Queued · #{rank}"), f"Funded once the budget reaches {rank}."
+    return _tag("idle", "Not chosen"), (
+        "Adds no coverage the network lacks, so the model never picks it. Pin it to force it in."
+    )
+
+
+def _site_panel(
+    slug: str, selected: str | None, queue: pd.DataFrame, budget: int, labels: dict
+) -> None:
+    """Inspect one site and pin, veto or release it."""
+    pinned, vetoed = overrides(slug)
+    with st.container(border=True):
+        st.markdown("**Site**")
+        st.selectbox(
+            "Find a site",
+            list(labels),
+            index=None,
+            placeholder="Search by building name or ID",
+            format_func=lambda sid: f"{labels.get(sid, '')} ({sid})",
+            key=f"find_{slug}",
+            on_change=_on_find,
+            args=(slug,),
+            label_visibility="collapsed",
+        )
+        if not selected or selected not in labels:
+            st.caption(
+                "Click a marker on the map or a row in the install queue, or search "
+                "above, to see a site and pin or veto it."
+            )
+            return
+
+        tag, line = _site_status(selected, pinned, vetoed, queue, budget)
+        st.markdown(
+            f'<div class="aed-site"><div class="aed-site-name">{escape(labels[selected])}</div>'
+            f'<div class="aed-site-meta">{selected} {tag}</div>'
+            f'<p class="aed-site-line">{line}</p></div>',
+            unsafe_allow_html=True,
+        )
+        pin_col, veto_col = st.columns(2)
+        if selected in pinned:
+            pin_col.button(
+                "Unpin",
+                icon=":material/keep_off:",
+                width="stretch",
+                key=f"pin_{slug}",
+                on_click=set_override,
+                args=(slug, selected, None),
+            )
+        else:
+            pin_col.button(
+                "Pin",
+                icon=":material/keep:",
+                width="stretch",
+                key=f"pin_{slug}",
+                help="Always include this site. The rest of the plan is re-solved around it.",
+                on_click=set_override,
+                args=(slug, selected, "pins"),
+            )
+        if selected in vetoed:
+            veto_col.button(
+                "Undo veto",
+                icon=":material/undo:",
+                width="stretch",
+                key=f"veto_{slug}",
+                on_click=set_override,
+                args=(slug, selected, None),
+            )
+        else:
+            veto_col.button(
+                "Veto",
+                icon=":material/block:",
+                width="stretch",
+                key=f"veto_{slug}",
+                help="Never include this site, for example a closure or a refusing landlord.",
+                on_click=set_override,
+                args=(slug, selected, "vetos"),
+            )
+        st.button(
+            "Close",
+            icon=":material/close:",
+            type="tertiary",
+            key=f"close_{slug}",
+            on_click=_deselect,
+            args=(slug,),
+        )
+
+
+def _changes_panel(slug: str, art: dict, queue: pd.DataFrame, budget: int, labels: dict) -> None:
+    """Every pin and veto in one list, each removable, with what they cost together."""
+    pinned, vetoed = overrides(slug)
+    with st.container(border=True):
+        st.markdown(f"**Your changes** · {len(pinned) + len(vetoed)}")
+        if not (pinned or vetoed):
+            st.caption(
+                "None yet, so this is the model's own plan. Pin sites you must include "
+                "and veto sites you cannot use; the model re-plans around them."
+            )
+            return
+        for kind, ids, text in (("pin", pinned, "Pinned"), ("veto", vetoed, "Vetoed")):
+            for site in ids:
+                name_col, act_col = st.columns([4, 1], vertical_alignment="center")
+                name_col.markdown(
+                    f'{_tag(kind, text)} <span class="aed-change">'
+                    f"{escape(labels.get(site, site))}</span>",
+                    unsafe_allow_html=True,
+                )
+                act_col.button(
+                    "",
+                    icon=":material/close:",
+                    type="tertiary",
+                    key=f"rm_{slug}_{site}",
+                    help=f"Remove this {text.lower()} site from your changes",
+                    on_click=set_override,
+                    args=(slug, site, None),
+                )
+        if len(pinned) > budget:
+            st.caption(
+                f"You pinned {len(pinned)} sites but fund {budget}; only the first "
+                f"{budget} pins are funded."
+            )
+        message = override_cost(art, queue, budget)
+        if message:
+            st.markdown(message)
+        st.button(
+            "Reset all changes",
+            icon=":material/restart_alt:",
+            width="stretch",
+            key=f"reset_{slug}",
+            on_click=clear_overrides,
+            args=(slug,),
+        )
+
+
 def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
-    """What to buy: map, queue, and the curve that says when to stop."""
+    """What to buy: map, site editor, queue, and the curve that says when to stop."""
     s = art["summary"]
+    slug = s["town"]
     queue = queue_for(art, preset)
     if queue is None or queue.empty:
         st.warning(safe_failure("no candidate site produced a positive coverage gain."))
         return
 
     shown = queue.head(budget)
+    candidates = art.get("candidates")
+    labels = (
+        dict(zip(candidates["site_id"], candidates["label"], strict=True))
+        if candidates is not None
+        else dict(zip(queue["site_id"], queue["label"], strict=True))
+    )
+
+    # Selections on the map or in the table arrive with the rerun they trigger,
+    # before those widgets redraw, so read them from state up front: the panel
+    # and the map highlight then reflect the click in the same run.
+    select_site(
+        slug, "map", _first_pick(st.session_state.get(f"map_plan_{slug}"), viz.CANDIDATE_LAYER_ID)
+    )
+    row = _first_pick(st.session_state.get(f"queue_{slug}"))
+    select_site(
+        slug,
+        "table",
+        shown.iloc[row]["site_id"] if row is not None and row < len(shown) else None,
+        token=(row, budget),
+    )
+    selected = st.session_state.get(f"selected_{slug}")
+
     before, after = s["baseline_coverage"], float(shown["cumulative_coverage"].iloc[-1])
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Coverage now", f"{before:.1%}")
@@ -730,84 +1011,61 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
         ),
     )
 
-    pins, vetos = art.get("_override_counts", (0, 0))
-    free_queue = art.get("_unconstrained")
-    if (pins or vetos) and free_queue is not None and not free_queue.empty:
-        at = min(budget, len(free_queue), len(queue))
-        unconstrained = float(free_queue["cumulative_coverage"].iloc[at - 1])
-        constrained = float(queue["cumulative_coverage"].iloc[at - 1])
-        cost = (unconstrained - constrained) * 100
-        if abs(cost) < 0.005:
-            message = f"**{pins} pinned, {vetos} vetoed** — no measurable cost at this budget."
-        elif cost > 0:
-            message = (
-                f"**{pins} pinned, {vetos} vetoed.** Your overrides cost {cost:.2f} percentage "
-                f"points at this budget ({constrained:.1%} against {unconstrained:.1%} "
-                "unconstrained). Everything else was re-optimised around them."
-            )
-        else:
-            # Greedy is a heuristic, not an exact method, so a forced first pick can
-            # occasionally lead it down a better path. Saying so is more honest than
-            # implying a constraint can never help.
-            message = (
-                f"**{pins} pinned, {vetos} vetoed** — and the plan improved by "
-                f"{-cost:.2f} points. The placement heuristic is not exact, so a constraint can "
-                "occasionally steer it somewhere better."
-            )
-        st.warning(message)
-
-    slug = s["town"]
-    mode = st.radio(
-        "Click the map to override",
-        ("Off", "Pin", "Veto"),
-        horizontal=True,
-        key=f"pickmode_{slug}",
-        help=(
-            "Pin forces a site into the plan; veto excludes it. Either way the model "
-            "re-solves around your choice and shows what it cost."
-        ),
-    )
-    if mode != "Off":
-        st.caption(
-            f"**{mode} mode.** Click a site marker to {mode.lower()} it. Only vetted "
-            "candidate buildings are clickable — clicking open ground does nothing, "
-            "because a device can only be placed in a building that passed the "
-            "eligibility filter. Use the sidebar lists to undo."
+    map_col, side = st.columns([5, 2], gap="medium")
+    with map_col:
+        bar_left, bar_right = st.columns([3, 1], vertical_alignment="center")
+        show_all = bar_left.toggle(
+            "Show every eligible site",
+            key=f"show_all_{slug}",
+            help=(
+                "Off: only sites in the plan, pinned or vetoed are drawn and clickable. On: "
+                "every vetted candidate building is drawn as a ring you can click and pin. "
+                "Open ground is never clickable, because a device can only go in a building "
+                "that passed the eligibility filter."
+            ),
         )
+        with bar_right.popover("Layers", icon=":material/layers:", width="stretch"):
+            for key, default in LAYER_DEFAULTS.items():
+                st.checkbox(LAYER_LABELS[key], value=default, key=f"layer_{key}")
 
-    # A stable key keeps one deck.gl instance alive across reruns. Without it
-    # Streamlit remounts the component whenever the layers change, deck.gl
-    # re-applies `initial_view_state`, and the camera snaps back to the fitted
-    # centre -- which reads as "the map didn't update" when in fact it redrew
-    # and jumped home. Keyed by town, so switching town still refits.
-    event = st.pydeck_chart(
-        plan_map(art, preset, budget, layers_on, pick_mode=mode),
-        key=f"map_plan_{slug}",
-        on_select="rerun" if mode != "Off" else "ignore",
-        selection_mode="single-object",
-    )
-    if mode != "Off":
-        _handle_map_click(event, slug, "pins" if mode == "Pin" else "vetos")
-    st.markdown(
-        viz.legend(viz.PLAN_LEGEND + (viz.CANDIDATE_LEGEND if mode != "Off" else [])),
-        unsafe_allow_html=True,
-    )
+        # A stable key keeps one deck.gl instance alive across reruns. Without it
+        # Streamlit remounts the component whenever the layers change, deck.gl
+        # re-applies `initial_view_state`, and the camera snaps back to the fitted
+        # centre. Keyed by town, so switching town still refits.
+        st.pydeck_chart(
+            plan_map(art, preset, budget, layers_on, candidates_on=show_all, selected=selected),
+            key=f"map_plan_{slug}",
+            on_select="rerun",
+            selection_mode="single-object",
+        )
+        st.markdown(viz.legend(viz.PLAN_LEGEND + viz.CANDIDATE_LEGEND), unsafe_allow_html=True)
+
+    with side:
+        _site_panel(slug, selected, queue, budget, labels)
+        _changes_panel(slug, art, queue, budget, labels)
+
     _gap_breakdown(art, preset, budget)
 
     left, right = st.columns([3, 2])
     with left:
         st.markdown("**Install queue**")
-        columns = ["rank", "site_id", "label", "coverage_added_pp", "cumulative_coverage"]
+        table = shown.copy()
+        origin = table["origin"] if "origin" in table.columns else pd.Series("", index=table.index)
+        table["status"] = np.where(origin == "pinned", "Pinned", "")
+        columns = ["rank", "status", "label", "coverage_added_pp", "cumulative_coverage"]
         for optional in ("new_ground_share", "deciding_key", "stable"):
-            if optional in shown.columns:
+            if optional in table.columns:
                 columns.append(optional)
         st.dataframe(
-            shown[columns],
+            table[columns],
             width="stretch",
             hide_index=True,
+            key=f"queue_{slug}",
+            on_select="rerun",
+            selection_mode="single-row",
             column_config={
                 "rank": st.column_config.NumberColumn("#", width="small"),
-                "site_id": st.column_config.TextColumn("ID", width="small"),
+                "status": st.column_config.TextColumn("", width="small"),
                 "label": "Site",
                 "coverage_added_pp": st.column_config.NumberColumn("Adds (pp)", format="%.2f"),
                 "cumulative_coverage": st.column_config.NumberColumn("Running", format="percent"),
@@ -821,13 +1079,18 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
             },
         )
         st.caption(
-            "*New ground* = share of this device's reach the existing network does not cover. "
-            "*Chosen by* = which priority actually decided the pick."
+            "Click a row to open that site in the panel beside the map. *New ground* = share "
+            "of the device's reach the existing network does not cover. *Chosen by* = which "
+            "priority actually decided the pick."
         )
     with right:
         st.markdown("**When to stop buying**")
         st.altair_chart(viz.coverage_curve(queue, before, budget), width="stretch")
         st.altair_chart(viz.marginal_gain_chart(queue), width="stretch")
+
+
+def _reroll_seed() -> None:
+    st.session_state["seed_value"] = int(np.random.SeedSequence().entropy % 100_000)
 
 
 def screen_test(art: dict, preset: str, layers_on: dict, budget: int, seed: int) -> None:
@@ -836,51 +1099,54 @@ def screen_test(art: dict, preset: str, layers_on: dict, budget: int, seed: int)
         "Does the plan hold up? Watch it fill the gaps, then test it against "
         "simulated emergencies, broken devices and changed assumptions."
     )
+    with st.popover(f"Simulation seed: {seed}", icon=":material/casino:"):
+        st.number_input("Seed", min_value=0, max_value=99_999, step=1, key="seed_value")
+        st.button("Draw a new seed", icon=":material/refresh:", on_click=_reroll_seed)
+        st.caption(
+            "The seed draws the synthetic incidents and the outage trials, and nothing "
+            "else. The install queue, the coverage figures and the robustness sweeps are "
+            "computed offline and do not move when you re-roll. Same seed and same inputs "
+            "always reproduce the same result."
+        )
     s = art["summary"]
     demo, service, sim_tab, stress_tab, scenario_tab = st.tabs(
-        ["▶ Watch the plan", "Service areas", "Simulated incidents", "Outages", "Robustness"]
+        ["Watch the plan", "Service areas", "Simulated incidents", "Outages", "Robustness"]
     )
 
     with demo:
         queue, steps = queue_for(art, preset), steps_for(art, preset)
-        st.markdown("**Watch the gaps close, one funded device at a time.**")
         if queue is None or queue.empty:
             st.warning(safe_failure("nothing to animate."))
-        elif st.button("▶ Play", type="primary"):
-            slot = st.empty()
-            for step in range(0, len(queue) + 1):
-                row = queue.iloc[step - 1] if step else None
-                coverage = (
-                    s["baseline_coverage"] if step == 0 else float(row["cumulative_coverage"])
-                )
-                gained = int((steps == step).sum()) if steps is not None and step else 0
-                remaining = (
-                    int((steps < 0).sum() + (steps > step).sum()) if steps is not None else 0
-                )
-                with slot.container():
-                    a, b, c, d = st.columns(4)
-                    a.metric("Devices funded", step)
-                    b.metric("Coverage", f"{coverage:.1%}")
-                    c.metric("Cells gained", gained)
-                    d.metric("Still uncovered", remaining)
-                    st.markdown(
-                        f"**#{step} {row['label']}** — adds {row['coverage_added_pp']:.2f} pp, "
-                        f"{gained} cell(s) newly covered"
-                        if step
-                        else "**Existing network only** — press through to fund devices."
-                    )
-                    st.pydeck_chart(
-                        plan_map(art, preset, step, layers_on, flash=step if step else None),
-                        key=f"map_demo_{art['summary']['town']}",
-                    )
-                time.sleep(0.85)
-            st.caption("Replaying precomputed results — nothing is re-solved.")
         else:
-            st.pydeck_chart(
-                plan_map(art, preset, 0, layers_on),
-                key=f"map_demo_{art['summary']['town']}",
+            slug = s["town"]
+            step = st.slider(
+                "Devices funded",
+                0,
+                len(queue),
+                value=min(budget, len(queue)),
+                key=f"demo_step_{slug}",
+                help="Drag to fund devices one at a time in queue order and watch the gaps close.",
             )
-            st.caption("Press Play to fund devices one at a time and watch the gaps close.")
+            row = queue.iloc[step - 1] if step else None
+            coverage = s["baseline_coverage"] if step == 0 else float(row["cumulative_coverage"])
+            gained = int((steps == step).sum()) if steps is not None and step else 0
+            remaining = int((steps < 0).sum() + (steps > step).sum()) if steps is not None else 0
+            a, b, c, d = st.columns(4)
+            a.metric("Devices funded", step)
+            b.metric("Coverage", f"{coverage:.1%}")
+            c.metric("Cells gained by this one", gained)
+            d.metric("Still uncovered", remaining)
+            st.markdown(
+                f"**#{step} {row['label']}** adds {row['coverage_added_pp']:.2f} points, "
+                f"{gained} cell(s) newly covered."
+                if step
+                else "**Existing network only.** Drag the slider to fund devices."
+            )
+            st.pydeck_chart(
+                plan_map(art, preset, step, layers_on, flash=step if step else None),
+                key=f"map_demo_{slug}",
+            )
+            st.caption("Replaying precomputed results; nothing is re-solved.")
 
     with service:
         st.markdown("**Who serves whom, and how unevenly.**")
@@ -1355,27 +1621,27 @@ def main() -> None:
             label_visibility="collapsed",
         )
         art = load_town(slug)
-        # Must run before the override multiselects below are instantiated.
-        apply_pending_overrides(slug)
 
         # The budget depends on the queue, which depends on the settings below,
         # so reserve its place at the top and fill it once the queue exists.
         st.markdown("### 2. How many new AEDs can you fund?")
         budget_slot = st.container()
 
-        st.markdown("### 3. Fine-tune (optional)")
-        advanced = st.expander("How sites are ranked")
-        advanced.caption(
-            "The default suits most planners. Change it to see how a different goal "
-            "reorders the list."
+        st.markdown("### 3. Ranking goal")
+        method = st.selectbox(
+            "Ranking goal",
+            list(ORDERABLE),
+            format_func=METHOD_LABELS.get,
+            key="method",
+            label_visibility="collapsed",
+            help=(
+                "The default suits most planners. Three more methods (an exact optimiser, "
+                "random picks, and doing nothing) appear as comparisons in Evidence; they "
+                "give a set, not an ordered list."
+            ),
         )
-        method = advanced.selectbox(
-            "Ranking method", list(ORDERABLE), format_func=METHOD_LABELS.get, key="method"
-        )
-        advanced.caption(
-            "Three more methods (an exact optimiser, random picks, and doing nothing) "
-            "appear as comparisons in Evidence. They give a set, not an ordered list."
-        )
+        advanced = st.expander("Tie-break priorities", icon=":material/tune:")
+        advanced.caption("When two sites add similar coverage, these decide which goes first.")
         preset = advanced.selectbox("What matters most", ["Custom", *PRESETS], key="preset")
         default_keys = list(PRESETS.get(preset, PRESETS[next(iter(PRESETS))]))
         levels = st.session_state.setdefault("levels", max(len(default_keys), 2))
@@ -1447,62 +1713,16 @@ def main() -> None:
             )
             budget_slot.caption(f"{note} 90% of the gain arrives by **{enough}**.")
 
-        overrides = st.expander("Force a site in or out")
-        overrides.caption(
-            "Local knowledge the model cannot see: a closure, a landlord, a promise. "
-            "You can also click a site on the Plan map."
-        )
-        candidates = art.get("candidates")
-        options = candidates["site_id"].tolist() if candidates is not None else []
-        labels = (
-            dict(zip(candidates["site_id"], candidates["label"], strict=True))
-            if candidates is not None
-            else {}
-        )
-        overrides.multiselect(
-            "Must include (pin)",
-            options,
-            format_func=lambda sid: f"{sid} — {labels.get(sid, '')}",
-            key=f"pins_{slug}",
-        )
-        overrides.multiselect(
-            "Must exclude (veto)",
-            options,
-            format_func=lambda sid: f"{sid} — {labels.get(sid, '')}",
-            key=f"vetos_{slug}",
-        )
+        pinned_n, vetoed_n = len(pinned), len(vetoed)
+        if pinned_n or vetoed_n:
+            st.caption(
+                f"Your changes: {pinned_n} pinned, {vetoed_n} vetoed. Edit them on the Plan tab."
+            )
 
-        sim = st.expander("Simulation seed")
-        seed_col, roll_col = sim.columns([3, 2])
-        seed = seed_col.number_input(
-            "Seed",
-            min_value=0,
-            max_value=99_999,
-            value=int(st.session_state.get("seed_value", SEED)),
-            step=1,
-            label_visibility="collapsed",
-        )
-        if roll_col.button("Re-roll", width="stretch", help="Draw a new seed"):
-            st.session_state["seed_value"] = int(np.random.SeedSequence().entropy % 100_000)
-            st.rerun()
-        st.session_state["seed_value"] = seed
-        sim.caption(
-            f"Seed **{seed}** draws the synthetic incidents and the outage trials, "
-            "and nothing else. The install queue, the coverage figures and the "
-            "robustness sweeps are computed offline and do not move when you "
-            "re-roll — see the pipeline seed in the footer. Same seed and same "
-            "inputs always reproduce the same result."
-        )
+        layers_on = layer_settings()
+        seed = int(st.session_state.setdefault("seed_value", SEED))
 
-        maps = st.expander("Map layers")
-        layers_on = {
-            "demand": maps.checkbox("Demand and gaps", value=True),
-            "existing": maps.checkbox("Covered today", value=True),
-            "proposed": maps.checkbox("What the plan adds", value=True),
-            "worst": maps.checkbox("Worst-served point", value=False),
-        }
-
-        with st.expander("Data, assumptions and limits"):
+        with st.expander("Data, assumptions and limits", icon=":material/info:"):
             for line in DISCLOSURES:
                 st.markdown(f"- {line}")
             st.markdown(f"- {OFFICIAL_CHANNELS}")
@@ -1541,5 +1761,6 @@ def main() -> None:
         f"· demand proxy {s['primary_proxy']} · source data February 2020 "
         "· all figures are modelled planning estimates."
     )
+
 
 main()

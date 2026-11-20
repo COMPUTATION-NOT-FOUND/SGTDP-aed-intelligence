@@ -410,6 +410,7 @@ def candidate_markers(
     pinned: tuple[str, ...] = (),
     vetoed: tuple[str, ...] = (),
     limit: int = 400,
+    selected: str | None = None,
 ) -> pdk.Layer | None:
     """Eligible sites as click targets, coloured by their role in the plan.
 
@@ -418,40 +419,56 @@ def candidate_markers(
     Clicking the marker itself removes both failure modes without inventing a
     nearest-neighbour rule the planner cannot see.
 
-    ``limit`` keeps the layer legible and the payload small; the proposed,
-    pinned and vetoed sites are always kept, and the remaining slots are filled
-    in candidate order so the set is deterministic.
+    ``limit`` caps the *extra* eligible sites drawn; the proposed, pinned, vetoed
+    and selected sites are always kept, so ``limit=0`` leaves only the sites the
+    plan already names clickable. Remaining slots fill in candidate order so the
+    set is deterministic.
+
+    Available sites are hollow rings and vetoed sites solid dark grey: the two
+    were both mid-grey fills before, so a veto was invisible on the map.
     """
     if candidates is None or len(candidates) == 0:
         return None
-    named = set(proposed_ids) | set(pinned) | set(vetoed)
+    named = set(proposed_ids) | set(pinned) | set(vetoed) | ({selected} if selected else set())
     keep = candidates[candidates["site_id"].isin(named)]
-    if len(keep) < limit:
-        rest = candidates[~candidates["site_id"].isin(named)].head(limit - len(keep))
+    if limit > 0:
+        rest = candidates[~candidates["site_id"].isin(named)].head(limit)
         keep = pd.concat([keep, rest])
     if keep.empty:
         return None
 
     frame = _points(keep, ("site_id", "label"))
-    states, colours = [], []
+    states, fills, lines = [], [], []
     for site_id in keep["site_id"]:
         if site_id in vetoed:
             states.append("vetoed")
-            colours.append([*VETOED, 170])
+            fills.append([*VETOED, 235])
+            lines.append([40, 40, 48, 255])
         elif site_id in pinned:
             states.append("pinned")
-            colours.append([*PINNED, 245])
+            fills.append([*PINNED, 245])
+            lines.append([255, 255, 255, 255])
         elif site_id in proposed_ids:
-            states.append("proposed")
-            colours.append([*PROPOSED, 235])
+            states.append("in plan")
+            fills.append([*PROPOSED, 235])
+            lines.append([255, 255, 255, 255])
         else:
             states.append("available")
-            colours.append([*EXISTING, 130])
+            fills.append([255, 255, 255, 210])
+            lines.append([*EXISTING, 255])
     frame["state"] = states
-    frame["colour"] = colours
-    frame["radius"] = [55 if s in ("pinned", "vetoed", "proposed") else 30 for s in states]
+    frame["colour"] = fills
+    frame["line"] = [
+        [26, 34, 48, 255] if site == selected else line
+        for site, line in zip(keep["site_id"], lines, strict=True)
+    ]
+    frame["width"] = [3.0 if site == selected else 1.2 for site in keep["site_id"]]
+    frame["radius"] = [
+        80 if site == selected else (55 if state != "available" else 32)
+        for site, state in zip(keep["site_id"], states, strict=True)
+    ]
     frame["label"] = [
-        f"{name} ({site}) — {state}"
+        f"{name} ({site}) — {state}. Click to select."
         for name, site, state in zip(keep["label"], keep["site_id"], states, strict=True)
     ]
     return pdk.Layer(
@@ -462,9 +479,13 @@ def candidate_markers(
         id=CANDIDATE_LAYER_ID,
         get_position="[lon, lat]",
         get_fill_color="colour",
+        get_line_color="line",
+        get_line_width="width",
+        line_width_units="pixels",
+        stroked=True,
         get_radius="radius",
-        radius_min_pixels=4,
-        radius_max_pixels=16,
+        radius_min_pixels=5,
+        radius_max_pixels=18,
         pickable=True,
         auto_highlight=True,
     )
@@ -472,9 +493,9 @@ def candidate_markers(
 
 CANDIDATE_LEGEND = [
     ("In the plan at this budget", [*PROPOSED, 235]),
-    ("You pinned it — must include", [*PINNED, 245]),
-    ("You vetoed it — must exclude", [*VETOED, 170]),
-    ("Eligible, not currently chosen", [*EXISTING, 130]),
+    ("Pinned: always included", [*PINNED, 245]),
+    ("Vetoed: never included", [*VETOED, 235]),
+    ("Eligible site, not chosen (ring)", [*EXISTING, 255]),
 ]
 
 

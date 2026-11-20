@@ -75,6 +75,22 @@ button[data-baseweb="tab"][aria-selected="true"] p { color: var(--primary); font
   margin-top: .75rem; }
 [data-testid="stSidebar"] [data-testid="stExpander"] details { border-radius: 10px; }
 
+/* Site editor: status pills and the selected-site card. Pill colours match the
+   map markers (viz.PROPOSED / PINNED / VETOED) so the panel and map read as one. */
+.aed-tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+  font-weight: 600; line-height: 1.6; vertical-align: 1px; white-space: nowrap; }
+.aed-tag.plan { background: #FBE7E6; color: #A8322F; }
+.aed-tag.pin { background: #E2F4EC; color: #1E7A52; }
+.aed-tag.veto { background: #ECECEF; color: #4A4A52; }
+.aed-tag.idle { background: var(--primary-soft); color: var(--primary); }
+.aed-site { margin: .25rem 0 .5rem; }
+.aed-site-name { font-size: 16px; font-weight: 600; color: var(--ink); line-height: 1.3; }
+.aed-site-meta { font-size: 13px; color: var(--muted); margin-top: .2rem;
+  font-variant-numeric: tabular-nums; }
+.aed-site-line { font-size: 14px; color: var(--muted); margin: .45rem 0 0; }
+.aed-change { font-size: 14px; color: var(--ink); }
+[data-testid="stVerticalBlockBorderWrapper"] { background: var(--surface); border-radius: 12px; }
+
 /* Footer caption */
 .aed-foot { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--hairline);
   font-size: 12px; color: var(--faint); }
@@ -93,8 +109,9 @@ def apply() -> None:
     st.markdown(_CSS, unsafe_allow_html=True)
 
 
-def header(town: str, existing: int, baseline: float, minutes: float, budget: int,
-           after: float) -> None:
+def header(
+    town: str, existing: int, baseline: float, minutes: float, budget: int, after: float
+) -> None:
     """Page header: context line, question, and the one-sentence answer."""
     gain = after - baseline
     st.markdown(

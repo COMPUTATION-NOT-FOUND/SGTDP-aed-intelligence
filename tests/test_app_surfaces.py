@@ -226,16 +226,36 @@ def test_app_binds_to_this_checkouts_package():
 
 
 @pytest.mark.gate
+def test_pin_and_veto_are_mutually_exclusive():
+    """One site can be pinned or vetoed, never both.
+
+    The old pair of independent lists let a site sit in both; the solver then
+    honoured the veto while the screen still counted the pin.
+    """
+    import app
+
+    state: dict = {}
+    app.set_override("t", "A", "pins", state)
+    app.set_override("t", "B", "vetos", state)
+    assert app.overrides("t", state) == (["A"], ["B"])
+    app.set_override("t", "A", "vetos", state)
+    assert app.overrides("t", state) == ([], ["B", "A"])
+    app.set_override("t", "B", None, state)
+    assert app.overrides("t", state) == ([], ["A"])
+    app.clear_overrides("t", state)
+    assert app.overrides("t", state) == ([], [])
+
+
+@pytest.mark.gate
 @pytest.mark.slow
 def test_map_click_override_reaches_the_solver():
-    """A map click must land in the override widgets without Streamlit raising.
+    """Overrides must reach the solver and their cost must reach the screen.
 
-    The override multiselects live in the sidebar, which renders *before* the
-    tabs holding the map. Writing to a widget's session-state key after that
-    widget exists raises ``StreamlitAPIException``, so the click records an
-    intent and ``apply_pending_overrides`` folds it in at the top of the next
-    run. That ordering is invisible from the code and fails only at runtime,
-    which is exactly what this gate covers.
+    Every override control (map click, queue row, search, pin and veto buttons)
+    writes the plain ``pins_``/``vetos_`` lists from a callback, before the
+    script runs. This drives the real app end to end: state in, no exception,
+    the price of the constrained solve rendered, and the site panel acting on a
+    selected site.
     """
     from streamlit.testing.v1 import AppTest
 
@@ -245,20 +265,23 @@ def test_map_click_override_reaches_the_solver():
         pytest.skip("pipeline has not been run in this checkout")
 
     at = AppTest.from_file(str(APP), default_timeout=300)
-    at.session_state[f"_pending_pins_{DEFAULT_TOWN}"] = "TP-006"
-    at.session_state[f"_pending_vetos_{DEFAULT_TOWN}"] = "TP-051"
+    at.session_state[f"pins_{DEFAULT_TOWN}"] = ["TP-006"]
+    at.session_state[f"vetos_{DEFAULT_TOWN}"] = ["TP-051"]
+    at.session_state[f"selected_{DEFAULT_TOWN}"] = "TP-006"
     at.run()
-
     assert not at.exception, f"app raised: {[e.value for e in at.exception]}"
-    assert "TP-006" in at.session_state[f"pins_{DEFAULT_TOWN}"], "pinned site never reached state"
-    assert "TP-051" in at.session_state[f"vetos_{DEFAULT_TOWN}"], "vetoed site never reached state"
-    # The intent is consumed, so a later rerun cannot re-apply it in a loop.
-    assert f"_pending_pins_{DEFAULT_TOWN}" not in at.session_state
 
     # An override the planner cannot price is not an informed override, so the
     # cost of the constrained solve has to reach the screen, not just the state.
-    warnings = " ".join(w.value for w in at.warning)
-    assert "1 pinned, 1 vetoed" in warnings, f"override cost never surfaced; saw: {warnings[:200]}"
+    shown = " ".join(m.value for m in at.markdown)
+    assert "1 pinned, 1 vetoed" in shown, "override cost never surfaced"
+
+    # The selected site is pinned, so its panel offers Unpin; pressing it must
+    # release the pin and leave the veto alone.
+    at.button(key=f"pin_{DEFAULT_TOWN}").click().run()
+    assert not at.exception, f"app raised: {[e.value for e in at.exception]}"
+    assert at.session_state[f"pins_{DEFAULT_TOWN}"] == []
+    assert at.session_state[f"vetos_{DEFAULT_TOWN}"] == ["TP-051"]
 
 
 def test_processed_artifacts_ship_with_the_repo():
