@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+from functools import partial
 from html import escape
 from pathlib import Path
 
@@ -331,7 +332,7 @@ def plan_map(
             proposed_ids=tuple(proposed["site_id"]) if proposed is not None else (),
             pinned=tuple(pinned),
             vetoed=tuple(vetoed),
-            limit=400 if candidates_on else 0,
+            limit=1_000_000 if candidates_on else 0,
             selected=selected,
         )
         if markers is not None:
@@ -435,26 +436,57 @@ def _first_pick(widget_state, layer: str | None = None) -> object | None:
     if layer is not None:
         picked = (get("objects") or {}).get(layer) or []
         return picked[0].get("site_id") if picked else None
+    cells = get("cells") or []
+    if cells:
+        return cells[0][0]
     rows = get("rows") or []
     return rows[0] if rows else None
 
 
-def select_site(slug: str, source: str, site_id: str | None, token=None) -> None:
-    """Make ``site_id`` the selected site when ``source``'s pick has changed.
+def _clear_table_pick(slug: str) -> None:
+    """Remount the queue table so no stale row stays highlighted.
 
-    Map and table selections persist across reruns, so reacting to the raw value
-    would snap the panel back to an old pick after the planner closed it or chose
-    another site elsewhere. Only a *new* pick from a source moves the selection.
-    ``token`` identifies a pick when the site id alone cannot: a table row keeps
-    its index while the queue reorders under it.
+    Streamlit keeps a table's selection by row index. After the plan is re-solved,
+    or the site changes by another route, that index names a different site.
     """
-    seen = f"_seen_{source}_{slug}"
-    token = site_id if token is None else token
-    if token == st.session_state.get(seen):
-        return
-    st.session_state[seen] = token
-    if site_id:
-        st.session_state[f"selected_{slug}"] = site_id
+    st.session_state[f"queue_rev_{slug}"] = st.session_state.get(f"queue_rev_{slug}", 0) + 1
+
+
+def _queue_key(slug: str) -> str:
+    return f"queue_{slug}_{st.session_state.get(f'queue_rev_{slug}', 0)}"
+
+
+def _on_map_pick(slug: str) -> None:
+    """Map callback: select the clicked site. Runs only on a real click."""
+    site = _first_pick(st.session_state.get(f"map_plan_{slug}"), viz.CANDIDATE_LAYER_ID)
+    if site:
+        st.session_state[f"selected_{slug}"] = site
+        _clear_table_pick(slug)
+
+
+def _on_queue_pick(slug: str, key: str, site_ids: tuple[str, ...]) -> None:
+    """Table callback: select the clicked row's site.
+
+    ``site_ids`` is the order on screen when the row was clicked, so a later
+    re-solve cannot turn the same row index into a different site.
+    """
+    row = _first_pick(st.session_state.get(key))
+    if row is not None and row < len(site_ids):
+        st.session_state[f"selected_{slug}"] = site_ids[row]
+
+
+def _on_override(slug: str, site_id: str, kind: str | None, label: str) -> None:
+    """Button callback: apply a pin, veto or release and confirm it."""
+    set_override(slug, site_id, kind)
+    _clear_table_pick(slug)
+    done = {"pins": "Pinned", "vetos": "Vetoed", None: "Released"}[kind]
+    st.toast(f"{done} {label}. Plan updated.")
+
+
+def _on_reset(slug: str) -> None:
+    clear_overrides(slug)
+    _clear_table_pick(slug)
+    st.toast("All pins and vetoes removed.")
 
 
 #: Plain-language names for the ranking methods. The keys stay the technical
@@ -783,7 +815,7 @@ def override_cost(art: dict, queue: pd.DataFrame, budget: int) -> str | None:
     if cost > 0:
         return (
             f"{head} Costs **{cost:.2f} points** of coverage at {budget} devices "
-            f"({constrained:.1%} against {unconstrained:.1%} without your changes). "
+            f"({constrained:.2%} against {unconstrained:.2%} without your changes). "
             "Every other pick was re-optimised around them."
         )
     # Greedy is a heuristic, not an exact method, so a forced pick can
@@ -795,16 +827,34 @@ def override_cost(art: dict, queue: pd.DataFrame, budget: int) -> str | None:
     )
 
 
+def plan_swaps(art: dict, queue: pd.DataFrame, budget: int, labels: dict) -> str | None:
+    """Which sites the overrides moved into and out of the funded plan."""
+    free = art.get("_unconstrained")
+    if free is None or free.empty:
+        return None
+    was, now = list(free["site_id"].head(budget)), list(queue["site_id"].head(budget))
+
+    def names(ids: list[str]) -> str:
+        text = ", ".join(labels.get(i, i) for i in ids[:4])
+        return text + (f" and {len(ids) - 4} more" if len(ids) > 4 else "")
+
+    left, came = [i for i in was if i not in now], [i for i in now if i not in was]
+    parts = [f"Out: {names(left)}." if left else "", f"In: {names(came)}." if came else ""]
+    return " ".join(p for p in parts if p) or None
+
+
 def _on_find(slug: str) -> None:
     """Search box callback: select the chosen site, then clear the box."""
     site = st.session_state.get(f"find_{slug}")
     if site:
         st.session_state[f"selected_{slug}"] = site
+        _clear_table_pick(slug)
     st.session_state[f"find_{slug}"] = None
 
 
 def _deselect(slug: str) -> None:
     st.session_state.pop(f"selected_{slug}", None)
+    _clear_table_pick(slug)
 
 
 def _site_status(
@@ -832,7 +882,8 @@ def _site_status(
     if rank:
         return _tag("idle", f"Queued · #{rank}"), f"Funded once the budget reaches {rank}."
     return _tag("idle", "Not chosen"), (
-        "Adds no coverage the network lacks, so the model never picks it. Pin it to force it in."
+        "Adds nothing beyond the sites already in the queue, so the model leaves it out. "
+        "Pin it to force it in."
     )
 
 
@@ -875,8 +926,8 @@ def _site_panel(
                 icon=":material/keep_off:",
                 width="stretch",
                 key=f"pin_{slug}",
-                on_click=set_override,
-                args=(slug, selected, None),
+                on_click=_on_override,
+                args=(slug, selected, None, labels[selected]),
             )
         else:
             pin_col.button(
@@ -885,8 +936,8 @@ def _site_panel(
                 width="stretch",
                 key=f"pin_{slug}",
                 help="Always include this site. The rest of the plan is re-solved around it.",
-                on_click=set_override,
-                args=(slug, selected, "pins"),
+                on_click=_on_override,
+                args=(slug, selected, "pins", labels[selected]),
             )
         if selected in vetoed:
             veto_col.button(
@@ -894,8 +945,8 @@ def _site_panel(
                 icon=":material/undo:",
                 width="stretch",
                 key=f"veto_{slug}",
-                on_click=set_override,
-                args=(slug, selected, None),
+                on_click=_on_override,
+                args=(slug, selected, None, labels[selected]),
             )
         else:
             veto_col.button(
@@ -904,8 +955,8 @@ def _site_panel(
                 width="stretch",
                 key=f"veto_{slug}",
                 help="Never include this site, for example a closure or a refusing landlord.",
-                on_click=set_override,
-                args=(slug, selected, "vetos"),
+                on_click=_on_override,
+                args=(slug, selected, "vetos", labels[selected]),
             )
         st.button(
             "Close",
@@ -942,8 +993,8 @@ def _changes_panel(slug: str, art: dict, queue: pd.DataFrame, budget: int, label
                     type="tertiary",
                     key=f"rm_{slug}_{site}",
                     help=f"Remove this {text.lower()} site from your changes",
-                    on_click=set_override,
-                    args=(slug, site, None),
+                    on_click=_on_override,
+                    args=(slug, site, None, labels.get(site, site)),
                 )
         if len(pinned) > budget:
             st.caption(
@@ -953,12 +1004,15 @@ def _changes_panel(slug: str, art: dict, queue: pd.DataFrame, budget: int, label
         message = override_cost(art, queue, budget)
         if message:
             st.markdown(message)
+        swaps = plan_swaps(art, queue, budget, labels)
+        if swaps:
+            st.caption(swaps)
         st.button(
             "Reset all changes",
             icon=":material/restart_alt:",
             width="stretch",
             key=f"reset_{slug}",
-            on_click=clear_overrides,
+            on_click=_on_reset,
             args=(slug,),
         )
 
@@ -980,19 +1034,6 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
         else dict(zip(queue["site_id"], queue["label"], strict=True))
     )
 
-    # Selections on the map or in the table arrive with the rerun they trigger,
-    # before those widgets redraw, so read them from state up front: the panel
-    # and the map highlight then reflect the click in the same run.
-    select_site(
-        slug, "map", _first_pick(st.session_state.get(f"map_plan_{slug}"), viz.CANDIDATE_LAYER_ID)
-    )
-    row = _first_pick(st.session_state.get(f"queue_{slug}"))
-    select_site(
-        slug,
-        "table",
-        shown.iloc[row]["site_id"] if row is not None and row < len(shown) else None,
-        token=(row, budget),
-    )
     selected = st.session_state.get(f"selected_{slug}")
 
     before, after = s["baseline_coverage"], float(shown["cumulative_coverage"].iloc[-1])
@@ -1035,20 +1076,13 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
         st.pydeck_chart(
             plan_map(art, preset, budget, layers_on, candidates_on=show_all, selected=selected),
             key=f"map_plan_{slug}",
-            on_select="rerun",
+            on_select=partial(_on_map_pick, slug),
             selection_mode="single-object",
         )
-        st.markdown(viz.legend(viz.PLAN_LEGEND + viz.CANDIDATE_LEGEND), unsafe_allow_html=True)
+        st.markdown(viz.legend(viz.SITE_LEGEND), unsafe_allow_html=True)
 
-    with side:
-        _site_panel(slug, selected, queue, budget, labels)
-        _changes_panel(slug, art, queue, budget, labels)
-
-    _gap_breakdown(art, preset, budget)
-
-    left, right = st.columns([3, 2])
-    with left:
         st.markdown("**Install queue**")
+        queue_key = _queue_key(slug)
         table = shown.copy()
         origin = table["origin"] if "origin" in table.columns else pd.Series("", index=table.index)
         table["status"] = np.where(origin == "pinned", "Pinned", "")
@@ -1060,12 +1094,13 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
             table[columns],
             width="stretch",
             hide_index=True,
-            key=f"queue_{slug}",
-            on_select="rerun",
-            selection_mode="single-row",
+            height=330,
+            key=queue_key,
+            on_select=partial(_on_queue_pick, slug, queue_key, tuple(shown["site_id"])),
+            selection_mode="single-cell",
             column_config={
                 "rank": st.column_config.NumberColumn("#", width="small"),
-                "status": st.column_config.TextColumn("", width="small"),
+                "status": st.column_config.TextColumn("Status", width="small"),
                 "label": "Site",
                 "coverage_added_pp": st.column_config.NumberColumn("Adds (pp)", format="%.2f"),
                 "cumulative_coverage": st.column_config.NumberColumn("Running", format="percent"),
@@ -1083,10 +1118,17 @@ def screen_plan(art: dict, preset: str, budget: int, layers_on: dict) -> None:
             "of the device's reach the existing network does not cover. *Chosen by* = which "
             "priority actually decided the pick."
         )
-    with right:
-        st.markdown("**When to stop buying**")
-        st.altair_chart(viz.coverage_curve(queue, before, budget), width="stretch")
-        st.altair_chart(viz.marginal_gain_chart(queue), width="stretch")
+
+    with side, st.container(key="plan_side"):
+        _site_panel(slug, selected, queue, budget, labels)
+        _changes_panel(slug, art, queue, budget, labels)
+
+    _gap_breakdown(art, preset, budget)
+
+    st.markdown("**When to stop buying**")
+    left, right = st.columns(2, gap="medium")
+    left.altair_chart(viz.coverage_curve(queue, before, budget), width="stretch")
+    right.altair_chart(viz.marginal_gain_chart(queue), width="stretch")
 
 
 def _reroll_seed() -> None:
@@ -1693,12 +1735,15 @@ def main() -> None:
 
         queue = queue_for(art, preset)
         max_k = max(len(queue) if queue is not None else 0, 1)
+        # A pin or veto can change the queue's length and so `max_value`. Without
+        # a key Streamlit treats that as a new widget and drops the planner's budget.
+        st.session_state["budget"] = min(st.session_state.get("budget", 10), max_k)
         budget = budget_slot.number_input(
             "New AEDs to fund",
             min_value=1,
             max_value=max_k,
-            value=min(10, max_k),
             step=1,
+            key="budget",
         )
         if queue is not None and not queue.empty:
             ceiling = float(queue["cumulative_coverage"].iloc[-1])

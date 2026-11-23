@@ -88,6 +88,10 @@ button[data-baseweb="tab"][aria-selected="true"] p { color: var(--primary); font
 .aed-site-meta { font-size: 13px; color: var(--muted); margin-top: .2rem;
   font-variant-numeric: tabular-nums; }
 .aed-site-line { font-size: 14px; color: var(--muted); margin: .45rem 0 0; }
+/* Keep the site editor in view while the queue below the map is scrolled. */
+@media (min-width: 901px) {
+  [data-testid="stLayoutWrapper"]:has(> .st-key-plan_side) { position: sticky; top: 4rem; }
+}
 .aed-change { font-size: 14px; color: var(--ink); }
 [data-testid="stVerticalBlockBorderWrapper"] { background: var(--surface); border-radius: 12px; }
 

@@ -283,6 +283,14 @@ def test_map_click_override_reaches_the_solver():
     assert at.session_state[f"pins_{DEFAULT_TOWN}"] == []
     assert at.session_state[f"vetos_{DEFAULT_TOWN}"] == ["TP-051"]
 
+    # Editing the plan must not discard the budget or jump to another site.
+    at.number_input(key="budget").set_value(20).run()
+    at.button(key=f"veto_{DEFAULT_TOWN}").click().run()
+    assert not at.exception, f"app raised: {[e.value for e in at.exception]}"
+    assert at.number_input(key="budget").value == 20, "a veto reset the budget"
+    assert at.session_state[f"selected_{DEFAULT_TOWN}"] == "TP-006"
+    assert set(at.session_state[f"vetos_{DEFAULT_TOWN}"]) == {"TP-006", "TP-051"}
+
 
 def test_processed_artifacts_ship_with_the_repo():
     """Derived artifacts are committed so a reviewer can run the tool on clone.

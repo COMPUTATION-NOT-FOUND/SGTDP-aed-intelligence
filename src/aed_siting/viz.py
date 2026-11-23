@@ -52,7 +52,7 @@ UNCOVERED = [222, 158, 54]
 INCIDENT = [90, 155, 220]
 SERVED = [88, 166, 255]
 PINNED = [46, 160, 110]
-VETOED = [120, 120, 128]
+VETOED = [45, 45, 55]
 #: A gap no candidate can reach. Desaturated on purpose -- it is still a gap, but
 #: nothing in the budget can act on it, so it must not compete for attention with
 #: the amber gaps a planner can actually close.
@@ -481,7 +481,7 @@ def candidate_markers(
         get_fill_color="colour",
         get_line_color="line",
         get_line_width="width",
-        line_width_units="pixels",
+        line_width_units=pdk.types.String("pixels"),
         stroked=True,
         get_radius="radius",
         radius_min_pixels=5,
@@ -496,6 +496,18 @@ CANDIDATE_LEGEND = [
     ("Pinned: always included", [*PINNED, 245]),
     ("Vetoed: never included", [*VETOED, 235]),
     ("Eligible site, not chosen (ring)", [*EXISTING, 255]),
+]
+
+#: Plan-tab legend: one entry per colour, sites first.
+SITE_LEGEND = [
+    ("In the plan", [*PROPOSED, 255]),
+    ("Pinned by you", [*PINNED, 245]),
+    ("Vetoed by you", [*VETOED, 255]),
+    ("Existing device, or eligible site (ring)", [*EXISTING, 255]),
+    ("Covered today", [*EXISTING, 120]),
+    ("Ground the plan adds", [*PROPOSED, 150]),
+    ("Gap a new device could close", [*UNCOVERED, 210]),
+    ("Gap no eligible building can reach", [*UNREACHABLE, 170]),
 ]
 
 
@@ -530,9 +542,10 @@ def _fit(frame: gpd.GeoDataFrame) -> tuple[float, float, float]:
     if frame is None or len(frame) == 0:
         return 1.3521, 103.8198, 11.0  # Singapore, wide
     minx, miny, maxx, maxy = frame.to_crs(CRS_WGS84).total_bounds
-    span = max(maxx - minx, maxy - miny, 1e-4)
-    # deck.gl zoom is log2: each level halves the visible span. 360 deg at zoom 0.
-    zoom = float(np.clip(np.log2(360.0 / span) - 0.45, 9.0, 15.0))
+    # Degrees per pixel needed so both sides fit the map (about 680 x 500 px) with a
+    # margin. deck.gl draws 360 degrees across 512 px at zoom 0, doubling per level.
+    scale = max((maxx - minx) / 600.0, (maxy - miny) / 430.0, 1e-6)
+    zoom = float(np.clip(np.log2(360.0 / 512.0 / scale), 9.0, 15.0))
     return float((miny + maxy) / 2), float((minx + maxx) / 2), zoom
 
 

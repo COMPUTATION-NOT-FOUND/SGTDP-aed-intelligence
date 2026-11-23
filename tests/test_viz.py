@@ -49,6 +49,7 @@ def layers(devices, town_artifacts):
         viz.voronoi_layer(town_artifacts["voronoi_before"]),
         viz.worst_point_layer((29500, 33000), 500.0),
         viz.incident_points(incidents),
+        viz.candidate_markers(town_artifacts["candidates"], limit=20),
     ]
 
 
