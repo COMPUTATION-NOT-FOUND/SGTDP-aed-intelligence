@@ -37,7 +37,7 @@ listed hours only and says so on screen.
 
 ## Live demo
 
-**▶ [Open the live app](https://sgtdp-aed-intelligence-mqhejpdxwgtefbtcwz4gzy.streamlit.app/)**
+**▶ [Open the live app](https://ai-course-planner-uyhzczagdujasxofd8happ.streamlit.app/)**
 — running on Streamlit Community Cloud, all four planning areas ready.
 
 **▶ [Watch the demo video](https://drive.google.com/drive/folders/16GgX-GL3ixS64YvcARlywA2eMAXyUuKW?usp=sharing)**
